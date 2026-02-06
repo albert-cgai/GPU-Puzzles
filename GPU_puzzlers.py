@@ -71,7 +71,8 @@ def map_spec(a):
 def map_test(cuda):
     def call(out, a) -> None:
         local_i = cuda.threadIdx.x
-        # FILL ME IN (roughly 1 lines)
+        # Each thread maps one element: simply read a[i] and write a[i]+10 to out[i].
+        out[local_i] = a[local_i] + 10
 
     return call
 
@@ -101,7 +102,8 @@ def zip_spec(a, b):
 def zip_test(cuda):
     def call(out, a, b) -> None:
         local_i = cuda.threadIdx.x
-        # FILL ME IN (roughly 1 lines)
+        # Each thread adds one element from a and one from b at the same index.
+        out[local_i] = a[local_i] + b[local_i]
 
     return call
 
@@ -129,7 +131,10 @@ problem.check()
 def map_guard_test(cuda):
     def call(out, a, size) -> None:
         local_i = cuda.threadIdx.x
-        # FILL ME IN (roughly 2 lines)
+        # We have more threads than data elements, so we must guard against
+        # out-of-bounds access by checking that the thread index is within size.
+        if local_i < size:
+            out[local_i] = a[local_i] + 10
 
     return call
 
@@ -162,7 +167,10 @@ def map_2D_test(cuda):
     def call(out, a, size) -> None:
         local_i = cuda.threadIdx.x
         local_j = cuda.threadIdx.y
-        # FILL ME IN (roughly 2 lines)
+        # 2D version of the guarded map: each thread handles one (i,j) element.
+        # Guard both dimensions since we may have more threads than the matrix size.
+        if local_i < size and local_j < size:
+            out[local_i, local_j] = a[local_i, local_j] + 10
 
     return call
 
@@ -189,7 +197,10 @@ def broadcast_test(cuda):
     def call(out, a, b, size) -> None:
         local_i = cuda.threadIdx.x
         local_j = cuda.threadIdx.y
-        # FILL ME IN (roughly 2 lines)
+        # a is (size,1) and b is (1,size). We broadcast by indexing a[i,0] and b[0,j]
+        # to produce the outer-sum matrix out[i,j] = a[i,0] + b[0,j].
+        if local_i < size and local_j < size:
+            out[local_i, local_j] = a[local_i, 0] + b[0, local_j]
 
     return call
 
@@ -225,7 +236,10 @@ problem.check()
 def map_block_test(cuda):
     def call(out, a, size) -> None:
         i = cuda.blockIdx.x * cuda.blockDim.x + cuda.threadIdx.x
-        # FILL ME IN (roughly 2 lines)
+        # Compute global index from block and thread indices.
+        # Guard needed because total threads across blocks may exceed array size.
+        if i < size:
+            out[i] = a[i] + 10
 
     return call
 
@@ -258,7 +272,11 @@ problem.check()
 def map_block2D_test(cuda):
     def call(out, a, size) -> None:
         i = cuda.blockIdx.x * cuda.blockDim.x + cuda.threadIdx.x
-        # FILL ME IN (roughly 4 lines)
+        # Compute global 2D index from block and thread indices in both dimensions.
+        j = cuda.blockIdx.y * cuda.blockDim.y + cuda.threadIdx.y
+        # Guard both dimensions against out-of-bounds access.
+        if i < size and j < size:
+            out[i, j] = a[i, j] + 10
 
     return call
 
@@ -308,7 +326,10 @@ def shared_test(cuda):
             shared[local_i] = a[i]
             cuda.syncthreads()
 
-        # FILL ME IN (roughly 2 lines)
+        # After syncing, all threads in the block have written to shared memory.
+        # Now read from shared memory and write to global output, adding 10.
+        if i < size:
+            out[i] = shared[local_i] + 10
 
     return call
 
@@ -353,7 +374,18 @@ def pool_test(cuda):
         shared = cuda.shared.array(TPB, numba.float32)
         i = cuda.blockIdx.x * cuda.blockDim.x + cuda.threadIdx.x
         local_i = cuda.threadIdx.x
-        # FILL ME IN (roughly 8 lines)
+        # Load data into shared memory (1 global read per thread).
+        if i < size:
+            shared[local_i] = a[i]
+        cuda.syncthreads()
+        # Each output[i] = sum of a[max(i-2,0) .. i], i.e. up to 3 elements.
+        # We read from shared memory to avoid extra global reads.
+        if i < size:
+            temp = 0.0
+            for j in range(0, 3):
+                if local_i - j >= 0:
+                    temp = temp + shared[local_i - j]
+            out[i] = temp
 
     return call
 
@@ -396,7 +428,23 @@ def dot_test(cuda):
 
         i = cuda.blockIdx.x * cuda.blockDim.x + cuda.threadIdx.x
         local_i = cuda.threadIdx.x
-        # FILL ME IN (roughly 9 lines)
+        # Each thread computes its element-wise product and stores in shared memory.
+        # Then we do a parallel reduction (prefix sum style) to sum all products.
+        if i < size:
+            shared[local_i] = a[i] * b[i]
+        else:
+            shared[local_i] = 0.0
+        cuda.syncthreads()
+        # Tree-based reduction: stride starts at half block and halves each step.
+        stride = 1
+        while stride < TPB:
+            if local_i % (2 * stride) == 0:
+                shared[local_i] = shared[local_i] + shared[local_i + stride]
+            cuda.syncthreads()
+            stride = stride * 2
+        # Thread 0 writes the final sum to global output.
+        if local_i == 0:
+            out[0] = shared[0]
     return call
 
 
@@ -443,7 +491,33 @@ def conv_test(cuda):
         i = cuda.blockIdx.x * cuda.blockDim.x + cuda.threadIdx.x
         local_i = cuda.threadIdx.x
 
-        # FILL ME IN (roughly 17 lines)
+        # Load input data into shared memory. We need TPB + MAX_CONV - 1 elements
+        # per block so that convolution at the block boundary has all needed data.
+        shared_a = cuda.shared.array(TPB_MAX_CONV, numba.float32)
+        shared_b = cuda.shared.array(MAX_CONV, numba.float32)
+        # Each thread loads its own element into shared_a.
+        if i < a_size:
+            shared_a[local_i] = a[i]
+        else:
+            shared_a[local_i] = 0.0
+        # Some threads also load the "halo" elements beyond the block boundary.
+        if local_i < b_size - 1:
+            next_i = i + TPB
+            if next_i < a_size:
+                shared_a[local_i + TPB] = a[next_i]
+            else:
+                shared_a[local_i + TPB] = 0.0
+        # Load the convolution kernel into shared memory.
+        if local_i < b_size:
+            shared_b[local_i] = b[local_i]
+        cuda.syncthreads()
+        # Compute convolution: out[i] = sum_j a[i+j]*b[j] for valid j.
+        if i < a_size:
+            temp = 0.0
+            for j in range(b_size):
+                if i + j < a_size:
+                    temp = temp + shared_a[local_i + j] * shared_b[j]
+            out[i] = temp
 
     return call
 
@@ -520,7 +594,23 @@ def sum_test(cuda):
         cache = cuda.shared.array(TPB, numba.float32)
         i = cuda.blockIdx.x * cuda.blockDim.x + cuda.threadIdx.x
         local_i = cuda.threadIdx.x
-        # FILL ME IN (roughly 12 lines)
+        # Load element into shared memory; pad with 0 if out of bounds.
+        if i < size:
+            cache[local_i] = a[i]
+        else:
+            cache[local_i] = 0.0
+        cuda.syncthreads()
+        # Parallel prefix sum (reduction): each step halves the active threads.
+        # At each step, thread local_i adds the element stride positions ahead.
+        stride = 1
+        while stride < TPB:
+            if local_i % (2 * stride) == 0:
+                cache[local_i] = cache[local_i] + cache[local_i + stride]
+            cuda.syncthreads()
+            stride = stride * 2
+        # Thread 0 of each block writes that block's sum to the output.
+        if local_i == 0:
+            out[cuda.blockIdx.x] = cache[0]
 
     return call
 
@@ -587,7 +677,23 @@ def axis_sum_test(cuda):
         i = cuda.blockIdx.x * cuda.blockDim.x + cuda.threadIdx.x
         local_i = cuda.threadIdx.x
         batch = cuda.blockIdx.y
-        # FILL ME IN (roughly 12 lines)
+        # Same as prefix sum but applied per row (batch dimension).
+        # Each block handles one chunk of columns for one row.
+        if i < size:
+            cache[local_i] = a[batch, i]
+        else:
+            cache[local_i] = 0.0
+        cuda.syncthreads()
+        # Tree reduction within the block.
+        stride = 1
+        while stride < TPB:
+            if local_i % (2 * stride) == 0:
+                cache[local_i] = cache[local_i] + cache[local_i + stride]
+            cuda.syncthreads()
+            stride = stride * 2
+        # Thread 0 writes the block sum for this row.
+        if local_i == 0:
+            out[batch, cuda.blockIdx.x] = cache[0]
 
     return call
 
@@ -640,7 +746,30 @@ def mm_oneblock_test(cuda):
         j = cuda.blockIdx.y * cuda.blockDim.y + cuda.threadIdx.y
         local_i = cuda.threadIdx.x
         local_j = cuda.threadIdx.y
-        # FILL ME IN (roughly 14 lines)
+        # Tiled matrix multiply: iterate over tiles of size TPB along the k dimension.
+        # Each iteration loads one TPB x TPB tile of a and b into shared memory,
+        # then each thread accumulates its partial dot product from those tiles.
+        temp = 0.0
+        for s in range(0, size, TPB):
+            # Load tile of a: row i, column s+local_j
+            if i < size and s + local_j < size:
+                a_shared[local_i, local_j] = a[i, s + local_j]
+            else:
+                a_shared[local_i, local_j] = 0.0
+            # Load tile of b: row s+local_i, column j
+            if s + local_i < size and j < size:
+                b_shared[local_i, local_j] = b[s + local_i, j]
+            else:
+                b_shared[local_i, local_j] = 0.0
+            cuda.syncthreads()
+            # Accumulate the dot product for this tile.
+            for k in range(TPB):
+                if s + k < size:
+                    temp = temp + a_shared[local_i, k] * b_shared[k, local_j]
+            cuda.syncthreads()
+        # Write the result to global memory.
+        if i < size and j < size:
+            out[i, j] = temp
 
     return call
 
